@@ -1,0 +1,485 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -34,6 +34,8 @@
+ #define GPU_CC_CX_SNOC    0x108c
+ #define GPU_CC_CX_GMU     0x1098
+ #define GPU_CC_CX_GFX3D   0x10a4
++#define GPU_CC_CX_GFX3D_SLV 0x10a8
++#define GPU_CC_CXO_CLK    0x109c
+ #define GPU_CC_GX_GDSCR   0x100c
+ #define GPU_CC_GX_CFG     0x1010
+ #define GPU_CC_GX_CXO     0x1060
+@@ -60,7 +62,9 @@
+ #define GPU_GCC_SIZE         0x001f0000ULL
+ #define GPU_GMU_BASE         0x0506a000ULL
+ #define GPU_GMU_SIZE         0x00031000ULL
+-#define GCC_GPU_GPLL0_REG    0x52004
++#define GCC_GPU_GPLL0_REG    0x52000
++#define GCC_GPU_GPLL0_HALT   0x52004
++#define GCC_GPU_CFG_AHB      0x71004
+ #define GCC_GPU_MEMNOC       0x7100c
+ #define GCC_GPU_SNOC         0x71018
+ #define GCC_GPU_VS           0x7a04c
+@@ -72,6 +76,301 @@
+ #define PLL_HW_UPDATE_BYPASS (1u << 23)
+ #define PLL_LOCK_DET         (1u << 31)
+ 
++/*
++ * Step 8: the A618 GMU is powered by the GX GDSC (the qcom,gpu-gmu "vdd"
++ * supply is gpu_gx_gdsc).  The GX GDSC's parent is the RPMh ARC rail
++ * "gfx.lvl" (VDD_GFX), and the GDSC needs gpu_cc_gx_gfx3d_clk_src running,
++ * with clamp/AON reset deasserted, before SW_COLLAPSE can be cleared.  All of
++ * these were missing in steps 6/7, so the GMU and GPU register blocks stayed
++ * powered off and read back as zero.
++ */
++
++struct SweetRegs {
++	IOMemoryMap *map;
++	volatile uint32_t *r;
++};
++
++static bool
++sweet_map_phys(uint64_t phys, uint64_t size, SweetRegs *out)
++{
++	IOMemoryDescriptor *md;
++
++	out->map = NULL;
++	out->r = NULL;
++	md = IOMemoryDescriptor::withPhysicalAddress(
++	    (IOPhysicalAddress)phys, (IOByteCount)size, kIODirectionInOut);
++	if (md == NULL) {
++		return false;
++	}
++	out->map = md->map(kIOMapInhibitCache);
++	md->release();
++	if (out->map == NULL) {
++		return false;
++	}
++	out->r = (volatile uint32_t *)out->map->getVirtualAddress();
++	return true;
++}
++
++static void
++sweet_unmap_phys(SweetRegs *m)
++{
++	if (m->map != NULL) {
++		m->map->release();
++		m->map = NULL;
++	}
++	m->r = NULL;
++}
++
++static bool
++sweet_res_id_match(const void *p, const char *name)
++{
++	const uint8_t *b = (const uint8_t *)p;
++	int i;
++
++	for (i = 0; name[i] != '\0'; i++) {
++		if (b[i] != (uint8_t)name[i]) {
++			return false;
++		}
++	}
++	for (; i < 8; i++) {
++		if (b[i] != 0) {
++			return false;
++		}
++	}
++	return true;
++}
++
++struct SweetCmdDbEntry {
++	uint32_t addr;
++	uint32_t level;		/* selected ARC level index */
++	uint32_t nlevels;
++	uint16_t levels[16];
++};
++
++#define SWEET_CMD_DB_PTR_PHYS	0x0c3f0000ULL
++#define SWEET_CMD_DB_FALLBACK	0x85f20000ULL
++#define SWEET_CMD_DB_MAGIC	0x0c0330dbU
++#define SWEET_CMD_DB_HDR_SIZE	144
++#define SWEET_RPMH_LOW_SVS	65	/* RPMH_REGULATOR_LEVEL_LOW_SVS */
++
++static bool
++sweet_cmd_db_lookup(const char *name, SweetCmdDbEntry *out)
++{
++	SweetRegs ptr;
++	SweetRegs db;
++	uint32_t dbphys = 0;
++	uint32_t dbsize = 0;
++	uint32_t *h;
++	uint8_t *dbp;
++	bool found = false;
++	int i, j, k;
++
++	memset(out, 0, sizeof(*out));
++	out->level = 4;
++
++	if (sweet_map_phys(SWEET_CMD_DB_PTR_PHYS, 0x1000, &ptr)) {
++		dbphys = ptr.r[(0x0c3f000cULL & 0xfff) / 4];
++		dbsize = ptr.r[(0x0c3f0010ULL & 0xfff) / 4];
++		IOLog("SWEET GPU: cmd-db ptr phys=%08x size=%08x\n",
++		    dbphys, dbsize);
++		sweet_unmap_phys(&ptr);
++	}
++	if (dbphys == 0 || dbsize < SWEET_CMD_DB_HDR_SIZE ||
++	    dbsize > 0x00100000) {
++		dbphys = (uint32_t)SWEET_CMD_DB_FALLBACK;
++		dbsize = 0x2000;
++		IOLog("SWEET GPU: cmd-db fallback phys=%08x\n", dbphys);
++	}
++
++	if (!sweet_map_phys(dbphys & ~0xfffULL,
++	    ((dbsize + 0xfff) & ~0xfffULL) + 0x1000, &db)) {
++		IOLog("SWEET GPU: cmd-db map failed\n");
++		return false;
++	}
++
++	dbp = (uint8_t *)db.r + (dbphys & 0xfff);
++	h = (uint32_t *)dbp;
++	if (h[1] != SWEET_CMD_DB_MAGIC) {
++		IOLog("SWEET GPU: cmd-db bad magic %08x\n", h[1]);
++		goto done;
++	}
++
++	for (i = 0; i < 8 && !found; i++) {
++		uint32_t w0 = h[2 + i * 4];
++		uint32_t w1 = h[3 + i * 4];
++		uint32_t slv = w0 & 0xffff;
++		uint32_t hoff = w0 >> 16;
++		uint32_t doff = w1 & 0xffff;
++		uint32_t cnt = w1 >> 16;
++		uint8_t *entries;
++
++		if (slv == 0) {
++			break;
++		}
++		entries = dbp + SWEET_CMD_DB_HDR_SIZE + hoff;
++		for (j = 0; j < (int)cnt; j++) {
++			uint32_t *e = (uint32_t *)(entries + j * 24);
++			uint32_t len, off;
++			uint8_t *aux;
++
++			if (!sweet_res_id_match(e, name)) {
++				continue;
++			}
++			out->addr = e[4];
++			len = e[5] & 0xffff;
++			off = e[5] >> 16;
++			out->nlevels = len / 2;
++			if (out->nlevels > 16) {
++				out->nlevels = 16;
++			}
++			aux = dbp + SWEET_CMD_DB_HDR_SIZE + doff + off;
++			for (k = 0; k < (int)out->nlevels; k++) {
++				out->levels[k] = (uint16_t)(aux[2 * k] |
++				    (aux[2 * k + 1] << 8));
++			}
++			for (k = 0; k < (int)out->nlevels; k++) {
++				if ((uint32_t)out->levels[k] + 1 >=
++				    SWEET_RPMH_LOW_SVS) {
++					out->level = k;
++					break;
++				}
++			}
++			IOLog("SWEET GPU: cmd-db %s addr=%08x nlev=%u lvl=%u"
++			    " raw=%04x %04x %04x %04x\n", name, out->addr,
++			    out->nlevels, out->level,
++			    out->nlevels > 0 ? out->levels[0] : 0,
++			    out->nlevels > 1 ? out->levels[1] : 0,
++			    out->nlevels > 2 ? out->levels[2] : 0,
++			    out->nlevels > 3 ? out->levels[3] : 0);
++			found = true;
++			break;
++		}
++	}
++	if (!found) {
++		IOLog("SWEET GPU: cmd-db %s not found\n", name);
++	}
++
++done:
++	sweet_unmap_phys(&db);
++	return found;
++}
++
++/*
++ * Minimal RPMh ARC write: program one command into an idle ACTIVE TCS and
++ * poll its completion status.  TCS layout from qcom-rpmh-mailbox.c:
++ * RSC_DRV_TCS_OFFSET=672 bytes, RSC_DRV_CMD_OFFSET=20 bytes.
++ */
++#define SWEET_RSC_PHYS		0x18220000ULL
++#define SWEET_RSC_SIZE		0x4000
++#define SWEET_RSC_DRV_OFF	0x0d00
++#define SWEET_TCS_OFF		168	/* 672 / 4 */
++#define SWEET_TCS_WAIT		4	/* 0x10 / 4 */
++#define SWEET_TCS_CTRL		5	/* 0x14 / 4 */
++#define SWEET_TCS_STATUS	6	/* 0x18 / 4 */
++#define SWEET_TCS_CMD_EN	7	/* 0x1c / 4 */
++#define SWEET_TCS_MSGID		12	/* 0x30 / 4 */
++#define SWEET_TCS_ADDR		13	/* 0x34 / 4 */
++#define SWEET_TCS_DATA		14	/* 0x38 / 4 */
++#define SWEET_TCS_CMD_STS	15	/* 0x3c / 4 */
++
++static bool
++sweet_rpmh_arc_write(uint32_t addr, uint32_t level, const char *name)
++{
++	SweetRegs rsc;
++	volatile uint32_t *base;
++	volatile uint32_t *drv;
++	uint32_t config, max_tcs, ncpt, ctl;
++	int m = -1;
++	int i;
++	bool ok = false;
++
++	if (!sweet_map_phys(SWEET_RSC_PHYS, SWEET_RSC_SIZE, &rsc)) {
++		IOLog("SWEET GPU: rsc map failed\n");
++		return false;
++	}
++	base = rsc.r;
++	drv = (volatile uint32_t *)((uint8_t *)base + SWEET_RSC_DRV_OFF);
++
++	config = base[0x0c / 4];
++	max_tcs = (config >> 12) & 0x3f;
++	ncpt = (config >> 27) & 0x1f;
++	if (max_tcs < 2 || max_tcs > 8) {
++		max_tcs = 8;
++	}
++	IOLog("SWEET GPU: rsc config=%08x max_tcs=%u ncpt=%u\n",
++	    config, max_tcs, ncpt);
++
++	for (i = 0; i < 2; i++) {
++		uint32_t st = drv[SWEET_TCS_STATUS + SWEET_TCS_OFF * i];
++		uint32_t en = drv[SWEET_TCS_CMD_EN + SWEET_TCS_OFF * i];
++
++		IOLog("SWEET GPU: rsc tcs%d status=%08x en=%08x\n", i, st, en);
++		if (m < 0 && st != 0 && en == 0) {
++			m = i;
++		}
++	}
++	if (m < 0) {
++		/* The status bit can be clear while the TCS is still free. */
++		for (i = 0; i < 2; i++) {
++			if (drv[SWEET_TCS_CMD_EN + SWEET_TCS_OFF * i] == 0) {
++				m = i;
++				break;
++			}
++		}
++	}
++	if (m < 0) {
++		IOLog("SWEET GPU: rsc no idle active TCS\n");
++		goto done;
++	}
++
++	/* Keep the RSC interrupt quiet; completion is polled below. */
++	drv[0x00 / 4] = 0;
++	drv[0x08 / 4] = 0xffffffff;
++
++	drv[SWEET_TCS_CMD_EN + SWEET_TCS_OFF * m] = 0;
++	drv[SWEET_TCS_WAIT + SWEET_TCS_OFF * m] = 0;
++
++	/* msgid: len=8, RESP_REQ, WRITE */
++	drv[SWEET_TCS_MSGID + SWEET_TCS_OFF * m] = 0x00010108;
++	drv[SWEET_TCS_ADDR + SWEET_TCS_OFF * m] = addr;
++	drv[SWEET_TCS_DATA + SWEET_TCS_OFF * m] = level;
++	drv[SWEET_TCS_WAIT + SWEET_TCS_OFF * m] = 1;
++	drv[SWEET_TCS_CMD_EN + SWEET_TCS_OFF * m] = 1;
++
++	ctl = drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m];
++	ctl &= ~(1u << 24);
++	drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m] = ctl;
++	(void)drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m];
++	ctl &= ~(1u << 16);
++	drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m] = ctl;
++	(void)drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m];
++	ctl = 1u << 16;
++	drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m] = ctl;
++	(void)drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m];
++	ctl |= 1u << 24;
++	drv[SWEET_TCS_CTRL + SWEET_TCS_OFF * m] = ctl;
++
++	for (i = 0; i < 10000; i++) {
++		uint32_t st = drv[SWEET_TCS_CMD_STS + SWEET_TCS_OFF * m];
++
++		if (st & (1u << 16)) {
++			ok = true;
++			break;
++		}
++		IODelay(1);
++	}
++	IOLog("SWEET GPU: rsc %s addr=%08x lvl=%u tcs%d st=%08x ok=%d\n",
++	    name, addr, level, m,
++	    drv[SWEET_TCS_CMD_STS + SWEET_TCS_OFF * m], ok ? 1 : 0);
++
++	drv[SWEET_TCS_CMD_EN + SWEET_TCS_OFF * m] = 0;
++	drv[SWEET_TCS_WAIT + SWEET_TCS_OFF * m] = 0;
++
++done:
++	sweet_unmap_phys(&rsc);
++	return ok;
++}
++
+ class SweetGPU : public IOService {
+ 	OSDeclareDefaultStructors(SweetGPU);
+ 
+@@ -252,12 +551,23 @@
+ 	if (fGCCMap != NULL) {
+ 		volatile uint32_t *gcc =
+ 		    (volatile uint32_t *)fGCCMap->getVirtualAddress();
++		/*
++		 * 0x52000 is the enable register for the GPLL0/GPLL0_DIV
++		 * branches; 0x52004 is only their halt status.  Also enable
++		 * gcc_gpu_cfg_ahb_clk (0x71004 bit 0), the parent of the
++		 * GPUCC AHB clock.
++		 */
++		gcc[GCC_GPU_CFG_AHB / 4] |= 1u;
++		gcc[0x52010 / 4] |= 1u;		/* gpll0 enable */
+ 		gcc[GCC_GPU_GPLL0_REG / 4] |= (1u << 15) | (1u << 16);
+ 		gcc[GCC_GPU_MEMNOC / 4] |= 1u;
+ 		gcc[GCC_GPU_SNOC / 4] |= 1u;
+ 		gcc[GCC_GPU_VS / 4] |= 1u;
+-		IOLog("SWEET GPU: gcc gpu 0x52004=%08x memnoc=%08x snoc=%08x vs=%08x\n",
+-		    gcc[GCC_GPU_GPLL0_REG / 4], gcc[GCC_GPU_MEMNOC / 4],
++		IODelay(10);
++		IOLog("SWEET GPU: gcc gpu 0x52000=%08x 0x52004=%08x gpll0=%08x/%08x cfg_ahb=%08x memnoc=%08x snoc=%08x vs=%08x\n",
++		    gcc[GCC_GPU_GPLL0_REG / 4], gcc[GCC_GPU_GPLL0_HALT / 4],
++		    gcc[0x52010 / 4], gcc[0x52024 / 4],
++		    gcc[GCC_GPU_CFG_AHB / 4], gcc[GCC_GPU_MEMNOC / 4],
+ 		    gcc[GCC_GPU_SNOC / 4], gcc[GCC_GPU_VS / 4]);
+ 	}
+ 
+@@ -322,6 +632,134 @@
+ 		    r[0], r[1], r[2], r[3]);
+ 		IOLog("SWEET GPU: step7 gmu %08x %08x %08x %08x\n",
+ 		    gmu[0], gmu[1], gmu[2], gmu[3]);
++
++		/*
++		 * Step 8: turn on the VDD_GFX (and MX) RPMh ARC rails, run the
++		 * gfx3d root clock, then power the GX GDSC in the same order
++		 * as the vendor gdsc-regulator driver.
++		 */
++		SweetCmdDbEntry gfx;
++		SweetCmdDbEntry mx;
++		bool have_gfx;
++		bool have_mx;
++
++		IOLog("SWEET GPU: step8 begin\n");
++		have_gfx = sweet_cmd_db_lookup("gfx.lvl", &gfx);
++		have_mx = sweet_cmd_db_lookup("mx.lvl", &mx);
++		if (have_mx) {
++			sweet_rpmh_arc_write(mx.addr, mx.level, "mx.lvl");
++		}
++		if (have_gfx) {
++			sweet_rpmh_arc_write(gfx.addr, gfx.level, "gfx.lvl");
++		}
++		IODelay(200);
++
++		/* GMU clock: GPLL0_DIV / 2 = 200 MHz (gmu-pwrlevel@1). */
++		if (cc[GPU_CC_GMU_CLK_CMD / 4] & (1u << 31)) {
++			cc[GPU_CC_GMU_CLK_CMD / 4] |= (1u << 1);
++			for (int i = 0; i < 1000; i++) {
++				if (!(cc[GPU_CC_GMU_CLK_CMD / 4] &
++				    (1u << 31))) {
++					break;
++				}
++				IODelay(1);
++			}
++		}
++		cc[GPU_CC_GMU_CLK_CFG / 4] = (6u << 8) | 3u;
++		cc[GPU_CC_GMU_CLK_CMD / 4] |= 1u;
++		for (int i = 0; i < 1000; i++) {
++			if (!(cc[GPU_CC_GMU_CLK_CMD / 4] & 1u)) {
++				break;
++			}
++			IODelay(1);
++		}
++
++		/* gfx3d root: GPLL0 / 4 = 200 MHz, force-enabled for the GDSC. */
++		cc[GPU_CC_GFX3D_CMD / 4] |= (1u << 1);
++		for (int i = 0; i < 1000; i++) {
++			if (!(cc[GPU_CC_GFX3D_CMD / 4] & (1u << 31))) {
++				break;
++			}
++			IODelay(1);
++		}
++		cc[GPU_CC_GFX3D_CFG / 4] = (5u << 8) | 7u;
++		cc[GPU_CC_GFX3D_CMD / 4] |= 1u;
++		for (int i = 0; i < 1000; i++) {
++			if (!(cc[GPU_CC_GFX3D_CMD / 4] & 1u)) {
++				break;
++			}
++			IODelay(1);
++		}
++		IOLog("SWEET GPU: step8 clk gmu_cmd=%08x gmu_cfg=%08x gfx_cmd=%08x gfx_cfg=%08x\n",
++		    cc[GPU_CC_GMU_CLK_CMD / 4], cc[GPU_CC_GMU_CLK_CFG / 4],
++		    cc[GPU_CC_GFX3D_CMD / 4], cc[GPU_CC_GFX3D_CFG / 4]);
++
++		/* Branches the GMU and GX GDSC need. */
++		cc[0x1004 / 4] |= 1u;		/* gpu_cc_cxo_aon_clk */
++		cc[GPU_CC_CXO_CLK / 4] |= 1u;
++		cc[GPU_CC_CRC_AHB / 4] |= 1u;
++		cc[GPU_CC_AHB_CLK / 4] |= 1u;
++		cc[GPU_CC_CX_APB / 4] |= 1u;
++		cc[GPU_CC_CX_SNOC / 4] |= 1u;
++		cc[GPU_CC_CX_GMU / 4] |= 1u;
++		cc[GPU_CC_CX_GFX3D / 4] |= 1u;
++		cc[GPU_CC_CX_GFX3D_SLV / 4] |= 1u;
++		cc[GPU_CC_GX_CXO / 4] |= 1u;
++		cc[GPU_CC_GX_VSENSE / 4] |= 1u;
++
++		/* GX GDSC: sw reset, AON reset, clamp off, clear collapse. */
++		SweetRegs gx;
++		if (sweet_map_phys(0x5091000, 0x2000, &gx)) {
++			volatile uint32_t *g = gx.r;
++			uint32_t v;
++
++			IOLog("SWEET GPU: step8 gdsc before gdscr=%08x cfg=%08x hw=%08x dom=%08x sw=%08x\n",
++			    g[GPU_CC_GX_GDSCR / 4], g[0x1010 / 4],
++			    g[0x1540 / 4], g[0x1508 / 4], g[0x1008 / 4]);
++			g[0x1008 / 4] |= 1u;
++			(void)g[0x1008 / 4];
++			IODelay(2);
++			g[0x1008 / 4] &= ~1u;
++			(void)g[0x1008 / 4];
++			g[0x1508 / 4] |= (1u << 4);
++			(void)g[0x1508 / 4];
++			IODelay(2);
++			g[0x1508 / 4] &= ~(1u << 4);
++			g[0x1508 / 4] &= ~1u;
++			(void)g[0x1508 / 4];
++
++			v = g[GPU_CC_GX_GDSCR / 4];
++			if (v & 2u) {
++				IOLog("SWEET GPU: step8 gdsc hw-ctrl %08x\n", v);
++				v &= ~2u;
++			}
++			g[GPU_CC_GX_GDSCR / 4] = v & ~1u;
++			IODelay(10);
++			for (int i = 0; i < 10000; i++) {
++				if (g[GPU_CC_GX_GDSCR / 4] & (1u << 31)) {
++					break;
++				}
++				IODelay(1);
++			}
++			IOLog("SWEET GPU: step8 gdsc after gdscr=%08x cfg=%08x hw=%08x dom=%08x sw=%08x\n",
++			    g[GPU_CC_GX_GDSCR / 4], g[0x1010 / 4],
++			    g[0x1540 / 4], g[0x1508 / 4], g[0x1008 / 4]);
++			sweet_unmap_phys(&gx);
++		} else {
++			IOLog("SWEET GPU: step8 gdsc map failed\n");
++		}
++
++		cc[GPU_CC_GX_GFX3D / 4] |= 1u;
++		cc[GPU_CC_GX_GMU / 4] |= 1u;
++		IODelay(200);
++		IOLog("SWEET GPU: step8 branch gfx3d=%08x gx_gmu=%08x cx_gmu=%08x cx_gfx3d=%08x\n",
++		    cc[GPU_CC_GX_GFX3D / 4], cc[GPU_CC_GX_GMU / 4],
++		    cc[GPU_CC_CX_GMU / 4], cc[GPU_CC_CX_GFX3D / 4]);
++		IOLog("SWEET GPU: step8 gpu %08x %08x %08x %08x\n",
++		    r[0], r[1], r[2], r[3]);
++		IOLog("SWEET GPU: step8 gmu %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		    gmu[0], gmu[1], gmu[2], gmu[3],
++		    gmu[4], gmu[5], gmu[6], gmu[7]);
+ 	}
+ 	return true;
+ }
