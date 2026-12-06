@@ -1,0 +1,76 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -27,6 +27,11 @@
+ #define SWEET_GPUCC_SIZE 0x00009000ULL
+ 
+ /* gpucc-sdmmagpie.c register offsets (GPUCC base 0x5090000) */
++#define GPU_CC_GX_BCR     0x1000
++#define GPU_CC_XO_BCR     0x1008
++#define GPU_CC_CX_BCR     0x1080
++#define GPU_CC_GFX3D_AON_BCR 0x10a0
++#define GPU_CC_GMU_BCR    0x1128
+ #define GPU_CC_CX_GDSCR   0x106c
+ #define GPU_CC_AHB_CLK    0x1078
+ #define GPU_CC_CRC_AHB    0x107c
+@@ -668,7 +673,30 @@
+ 		}
+ 		IODelay(200);
+ 
+-		/* GMU clock: GPLL0_DIV / 2 = 200 MHz (gmu-pwrlevel@1). */
++		/* Deassert the GPUCC block resets before touching its RCGs. */
++		IOLog("SWEET GPU: step8 bcr before gx=%08x xo=%08x cx=%08x aon=%08x gmu=%08x\n",
++		    cc[GPU_CC_GX_BCR / 4], cc[GPU_CC_XO_BCR / 4],
++		    cc[GPU_CC_CX_BCR / 4], cc[GPU_CC_GFX3D_AON_BCR / 4],
++		    cc[GPU_CC_GMU_BCR / 4]);
++		cc[GPU_CC_GX_BCR / 4] &= ~1u;
++		cc[GPU_CC_XO_BCR / 4] &= ~1u;
++		cc[GPU_CC_CX_BCR / 4] &= ~1u;
++		cc[GPU_CC_GFX3D_AON_BCR / 4] &= ~1u;
++		cc[GPU_CC_GMU_BCR / 4] &= ~1u;
++		IODelay(10);
++		IOLog("SWEET GPU: step8 bcr after gx=%08x xo=%08x cx=%08x aon=%08x gmu=%08x\n",
++		    cc[GPU_CC_GX_BCR / 4], cc[GPU_CC_XO_BCR / 4],
++		    cc[GPU_CC_CX_BCR / 4], cc[GPU_CC_GFX3D_AON_BCR / 4],
++		    cc[GPU_CC_GMU_BCR / 4]);
++
++		/*
++		 * Step 10: the GCC GPLL0 branch bits refuse to set even with
++		 * GPU_BCR/MISC cleared, so use GPUCC PLL0 (locked according to
++		 * PLL_MODE bits 31/30) as the source.  GMU parent_map_0 src 1
++		 * is P_GPU_CC_PLL0_OUT_MAIN; /2 for the 200 MHz GMU domain.
++		 */
++		IOLog("SWEET GPU: step8 pll0 mode=%08x status=%08x\n",
++		    cc[0x00 / 4], cc[0x24 / 4]);
+ 		if (cc[GPU_CC_GMU_CLK_CMD / 4] & (1u << 31)) {
+ 			cc[GPU_CC_GMU_CLK_CMD / 4] |= (1u << 1);
+ 			for (int i = 0; i < 1000; i++) {
+@@ -679,7 +707,7 @@
+ 				IODelay(1);
+ 			}
+ 		}
+-		cc[GPU_CC_GMU_CLK_CFG / 4] = (6u << 8) | 3u;
++		cc[GPU_CC_GMU_CLK_CFG / 4] = (1u << 8) | 3u;
+ 		cc[GPU_CC_GMU_CLK_CMD / 4] |= 1u;
+ 		for (int i = 0; i < 1000; i++) {
+ 			if (!(cc[GPU_CC_GMU_CLK_CMD / 4] & 1u)) {
+@@ -688,7 +716,10 @@
+ 			IODelay(1);
+ 		}
+ 
+-		/* gfx3d root: GPLL0 / 4 = 200 MHz, force-enabled for the GDSC. */
++		/*
++		 * gfx3d root: parent_map_2 src 1 is P_CRC_DIV (from GPUCC
++		 * PLL0 out_even), force-enabled for the GDSC.
++		 */
+ 		cc[GPU_CC_GFX3D_CMD / 4] |= (1u << 1);
+ 		for (int i = 0; i < 1000; i++) {
+ 			if (!(cc[GPU_CC_GFX3D_CMD / 4] & (1u << 31))) {
+@@ -696,7 +727,7 @@
+ 			}
+ 			IODelay(1);
+ 		}
+-		cc[GPU_CC_GFX3D_CFG / 4] = (5u << 8) | 7u;
++		cc[GPU_CC_GFX3D_CFG / 4] = (1u << 8) | 1u;
+ 		cc[GPU_CC_GFX3D_CMD / 4] |= 1u;
+ 		for (int i = 0; i < 1000; i++) {
+ 			if (!(cc[GPU_CC_GFX3D_CMD / 4] & 1u)) {
