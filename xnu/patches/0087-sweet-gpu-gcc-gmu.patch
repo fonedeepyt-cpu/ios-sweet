@@ -1,0 +1,143 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -56,6 +56,17 @@
+ #define GPU_CC_GFX3D_CMD     0x101c
+ #define GPU_CC_GFX3D_CFG     0x1020
+ 
++#define GPU_GCC_BASE         0x00100000ULL
++#define GPU_GCC_SIZE         0x001f0000ULL
++#define GPU_GMU_BASE         0x0506a000ULL
++#define GPU_GMU_SIZE         0x00031000ULL
++#define GCC_GPU_GPLL0_REG    0x52004
++#define GCC_GPU_MEMNOC       0x7100c
++#define GCC_GPU_SNOC         0x71018
++#define GCC_GPU_VS           0x7a04c
++#define GPU_CC_GMU_CLK_CMD   0x1120
++#define GPU_CC_GMU_CLK_CFG   0x1124
++
+ #define PLL_OUTCTRL          (1u << 0)
+ #define PLL_RESET_N          (1u << 2)
+ #define PLL_HW_UPDATE_BYPASS (1u << 23)
+@@ -66,6 +77,8 @@
+ 
+ 	IOMemoryMap *fMap;
+ 	IOMemoryMap *fCCMap;
++	IOMemoryMap *fGCCMap;
++	IOMemoryMap *fGMUMap;
+ 
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -83,6 +96,8 @@
+ 	}
+ 	fMap = NULL;
+ 	fCCMap = NULL;
++	fGCCMap = NULL;
++	fGMUMap = NULL;
+ 
+ 	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+ 	    (IOPhysicalAddress)SWEET_GPU_BASE, (IOByteCount)SWEET_GPU_SIZE,
+@@ -222,11 +237,35 @@
+ 	    cc[GPU_CC_PLL0_MODE / 4], cc[GPU_CC_PLL0_STATUS / 4],
+ 	    cc[GPU_CC_PLL0_USER_LO / 4], cc[GPU_CC_PLL0_USER_HI / 4]);
+ 
++	/*
++	 * Step 6a: GCC GPU clocks. gcc_gpu_gpll0_clk_src (0x52004 bit 15)
++	 * is the GPLL0 branch used by gfx3d_clk_src source 5; the
++	 * memnoc/snoc/vs branches clock the GPU interconnect.
++	 */
++	IOMemoryDescriptor *gccmd = IOMemoryDescriptor::withPhysicalAddress(
++	    (IOPhysicalAddress)GPU_GCC_BASE, (IOByteCount)GPU_GCC_SIZE,
++	    kIODirectionInOut);
++	if (gccmd != NULL) {
++		fGCCMap = gccmd->map(kIOMapInhibitCache);
++		gccmd->release();
++	}
++	if (fGCCMap != NULL) {
++		volatile uint32_t *gcc =
++		    (volatile uint32_t *)fGCCMap->getVirtualAddress();
++		gcc[GCC_GPU_GPLL0_REG / 4] |= (1u << 15) | (1u << 16);
++		gcc[GCC_GPU_MEMNOC / 4] |= 1u;
++		gcc[GCC_GPU_SNOC / 4] |= 1u;
++		gcc[GCC_GPU_VS / 4] |= 1u;
++		IOLog("SWEET GPU: gcc gpu 0x52004=%08x memnoc=%08x snoc=%08x vs=%08x\n",
++		    gcc[GCC_GPU_GPLL0_REG / 4], gcc[GCC_GPU_MEMNOC / 4],
++		    gcc[GCC_GPU_SNOC / 4], gcc[GCC_GPU_VS / 4]);
++	}
++
+ 	IOLog("SWEET GPU: gfx3d before cmd=%08x cfg=%08x branch=%08x\n",
+ 	    cc[GPU_CC_GFX3D_CMD / 4], cc[GPU_CC_GFX3D_CFG / 4],
+ 	    cc[GPU_CC_GX_GFX3D / 4]);
+-	/* CFG_RCGR: src_sel=1 (P_CRC_DIV) << 8 | pre_div=1 */
+-	cc[GPU_CC_GFX3D_CFG / 4] = (1u << 8) | 1u;
++	/* CFG_RCGR: src_sel=5 (P_GPLL0_OUT_MAIN) << 8 | pre_div=1 */
++	cc[GPU_CC_GFX3D_CFG / 4] = (5u << 8) | 1u;
+ 	/* CMD_RCGR: CFG_UPDATE=1, clear force-enable */
+ 	cc[GPU_CC_GFX3D_CMD / 4] = 0x1;
+ 	cc[GPU_CC_GX_GFX3D / 4] |= 1u;
+@@ -235,6 +274,36 @@
+ 	    cc[GPU_CC_GX_GFX3D / 4]);
+ 	IOLog("SWEET GPU: after gfx3d clock %08x %08x %08x %08x\n",
+ 	    r[0], r[1], r[2], r[3]);
++
++	/*
++	 * Step 6b: GMU clock + probe. gmu_clk_src source 6
++	 * (P_GPLL0_OUT_MAIN_DIV), pre_div=1; cx_gmu/gx_gmu branches.
++	 */
++	IOLog("SWEET GPU: gmu before clk_cmd=%08x clk_cfg=%08x cx=%08x gx=%08x\n",
++	    cc[GPU_CC_GMU_CLK_CMD / 4], cc[GPU_CC_GMU_CLK_CFG / 4],
++	    cc[GPU_CC_CX_GMU / 4], cc[GPU_CC_GX_GMU / 4]);
++	cc[GPU_CC_GMU_CLK_CFG / 4] = (6u << 8) | 1u;
++	cc[GPU_CC_GMU_CLK_CMD / 4] = 0x1;
++	cc[GPU_CC_CX_GMU / 4] |= 1u;
++	cc[GPU_CC_GX_GMU / 4] |= 1u;
++	IOLog("SWEET GPU: gmu after clk_cmd=%08x clk_cfg=%08x cx=%08x gx=%08x\n",
++	    cc[GPU_CC_GMU_CLK_CMD / 4], cc[GPU_CC_GMU_CLK_CFG / 4],
++	    cc[GPU_CC_CX_GMU / 4], cc[GPU_CC_GX_GMU / 4]);
++
++	IOMemoryDescriptor *gmumd = IOMemoryDescriptor::withPhysicalAddress(
++	    (IOPhysicalAddress)GPU_GMU_BASE, (IOByteCount)GPU_GMU_SIZE,
++	    kIODirectionInOut);
++	if (gmumd != NULL) {
++		fGMUMap = gmumd->map(kIOMapInhibitCache);
++		gmumd->release();
++	}
++	if (fGMUMap != NULL) {
++		volatile uint32_t *gmu =
++		    (volatile uint32_t *)fGMUMap->getVirtualAddress();
++		IOLog("SWEET GPU: gmu regs %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		    gmu[0], gmu[1], gmu[2], gmu[3],
++		    gmu[4], gmu[5], gmu[6], gmu[7]);
++	}
+ 	return true;
+ }
+ 
+@@ -249,6 +318,14 @@
+ 		fCCMap->release();
+ 		fCCMap = NULL;
+ 	}
++	if (fGCCMap != NULL) {
++		fGCCMap->release();
++		fGCCMap = NULL;
++	}
++	if (fGMUMap != NULL) {
++		fGMUMap->release();
++		fGMUMap = NULL;
++	}
+ 	IOService::stop(provider);
+ }
+ 
+@@ -263,6 +340,14 @@
+ 		fCCMap->release();
+ 		fCCMap = NULL;
+ 	}
++	if (fGCCMap != NULL) {
++		fGCCMap->release();
++		fGCCMap = NULL;
++	}
++	if (fGMUMap != NULL) {
++		fGMUMap->release();
++		fGMUMap = NULL;
++	}
+ 	IOService::free();
+ }
+ 
