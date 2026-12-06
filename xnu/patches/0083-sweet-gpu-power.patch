@@ -1,0 +1,140 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -17,16 +17,29 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
++#include <string.h>
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 
+ #define SWEET_GPU_BASE  0x05000000ULL
+ #define SWEET_GPU_SIZE  0x00040000ULL
++#define SWEET_GPUCC_BASE 0x05090000ULL
++#define SWEET_GPUCC_SIZE 0x00009000ULL
++
++/* gpucc-sdmmagpie.c register offsets (GPUCC base 0x5090000) */
++#define GPU_CC_CX_GDSCR   0x106c
++#define GPU_CC_AHB_CLK    0x1078
++#define GPU_CC_CRC_AHB    0x107c
++#define GPU_CC_CX_APB     0x1088
++#define GPU_CC_CX_SNOC    0x108c
++#define GPU_CC_CX_GMU     0x1098
++#define GPU_CC_CX_GFX3D   0x10a4
+ 
+ class SweetGPU : public IOService {
+ 	OSDeclareDefaultStructors(SweetGPU);
+ 
+ 	IOMemoryMap *fMap;
++	IOMemoryMap *fCCMap;
+ 
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -43,6 +56,7 @@
+ 		return false;
+ 	}
+ 	fMap = NULL;
++	fCCMap = NULL;
+ 
+ 	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+ 	    (IOPhysicalAddress)SWEET_GPU_BASE, (IOByteCount)SWEET_GPU_SIZE,
+@@ -63,6 +77,49 @@
+ 	    r[0], r[1], r[2], r[3]);
+ 	IOLog("SWEET GPU: rbbm %08x %08x %08x\n",
+ 	    r[0x10 / 4], r[0x100 / 4], r[0x1000 / 4]);
++
++	/*
++	 * The probe reads all zero: the GPU CX block is unpowered. Enable the
++	 * GPUCC AHB/APB/SNOC clocks and clear SW_COLLAPSE in the CX GDSC, then
++	 * read the GPU registers again. The GX core/GMU power comes later.
++	 */
++	IOMemoryDescriptor *ccmd = IOMemoryDescriptor::withPhysicalAddress(
++	    (IOPhysicalAddress)SWEET_GPUCC_BASE, (IOByteCount)SWEET_GPUCC_SIZE,
++	    kIODirectionInOut);
++	if (ccmd == NULL) {
++		IOLog("SWEET GPU: no gpucc memory descriptor\n");
++		return true;
++	}
++	fCCMap = ccmd->map(kIOMapInhibitCache);
++	ccmd->release();
++	if (fCCMap == NULL) {
++		IOLog("SWEET GPU: gpucc map failed\n");
++		return true;
++	}
++
++	volatile uint32_t *cc = (volatile uint32_t *)fCCMap->getVirtualAddress();
++	IOLog("SWEET GPU: gpucc before cx=%08x ahb=%08x apb=%08x snoc=%08x\n",
++	    cc[GPU_CC_CX_GDSCR / 4], cc[GPU_CC_AHB_CLK / 4],
++	    cc[GPU_CC_CX_APB / 4], cc[GPU_CC_CX_SNOC / 4]);
++
++	/* gpu_cc_ahb_clk is CLK_IS_CRITICAL; apb/snoc are the CX bus clocks */
++	cc[GPU_CC_AHB_CLK / 4] |= 1u;
++	cc[GPU_CC_CX_APB / 4] |= 1u;
++	cc[GPU_CC_CX_SNOC / 4] |= 1u;
++
++	/* gpu_cx_gdsc: clear SW_COLLAPSE (bit 0), poll PWR_ON (bit 31) */
++	cc[GPU_CC_CX_GDSCR / 4] &= ~1u;
++	for (int i = 0; i < 2000; i++) {
++		if (cc[GPU_CC_CX_GDSCR / 4] & (1u << 31)) {
++			break;
++		}
++		IODelay(1);
++	}
++	IOLog("SWEET GPU: gpucc after cx=%08x ahb=%08x apb=%08x snoc=%08x\n",
++	    cc[GPU_CC_CX_GDSCR / 4], cc[GPU_CC_AHB_CLK / 4],
++	    cc[GPU_CC_CX_APB / 4], cc[GPU_CC_CX_SNOC / 4]);
++	IOLog("SWEET GPU: after power %08x %08x %08x %08x\n",
++	    r[0], r[1], r[2], r[3]);
+ 	return true;
+ }
+ 
+@@ -73,6 +130,10 @@
+ 		fMap->release();
+ 		fMap = NULL;
+ 	}
++	if (fCCMap != NULL) {
++		fCCMap->release();
++		fCCMap = NULL;
++	}
+ 	IOService::stop(provider);
+ }
+ 
+@@ -83,6 +144,10 @@
+ 		fMap->release();
+ 		fMap = NULL;
+ 	}
++	if (fCCMap != NULL) {
++		fCCMap->release();
++		fCCMap = NULL;
++	}
+ 	IOService::free();
+ }
+ 
+@@ -145,6 +210,7 @@
+     OSObject *target, void *reference)
+ {
+ 	unsigned long long si0 = 0, si1 = 0, si2 = 0;
++	IOReturn ret = kIOReturnUnsupported;
+ 
+ 	(void)dispatch;
+ 	(void)target;
+@@ -163,7 +229,18 @@
+ 	    selector, args->scalarInputCount, si0, si1, si2,
+ 	    (unsigned)args->structureInputSize,
+ 	    (unsigned)args->structureOutputSize);
+-	return kIOReturnUnsupported;
++
++	/*
++	 * Selector 2 is the first query backboardd sends (536-byte structure
++	 * output). Return a zeroed blob for now so Metal proceeds to the next
++	 * selectors; every selector is logged above.
++	 */
++	if (selector == 2 && args->structureOutput != NULL &&
++	    args->structureOutputSize >= 536) {
++		memset(args->structureOutput, 0, 536);
++		ret = kIOReturnSuccess;
++	}
++	return ret;
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
