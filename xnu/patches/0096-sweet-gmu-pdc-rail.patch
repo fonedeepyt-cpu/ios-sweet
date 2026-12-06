@@ -1,0 +1,205 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -393,6 +393,123 @@
+ 	return ok;
+ }
+ 
++/*
++ * Step 15: the vendor a6xx_gmu_fw_start() loads the GPU PDC/RSC sequencer
++ * ucode before the CM3 image, then uses the "HFI use register" quirk
++ * (gfx_rail_on) to ask the GMU/PDC to bring up the GX rail.  Without the
++ * PDC ucode the CM3 firmware still boots to 0xBABEFACE, but SPTPRAC stays
++ * off (status 0x94: SPTPRAC/SP clock/GX clock all off).
++ */
++#define SWEET_PDC_CFG_BASE	0x0b290000ULL
++#define SWEET_PDC_SEQ_BASE	0x0b490000ULL
++#define SWEET_PDC_SIZE		0x10000
++
++static void
++sweet_gmu_pdc_load(volatile uint32_t *gmu)
++{
++	SweetRegs cfg;
++	SweetRegs seq;
++
++	if (!sweet_map_phys(SWEET_PDC_CFG_BASE, SWEET_PDC_SIZE, &cfg)) {
++		IOLog("SWEET GPU: step15 pdc cfg map failed\n");
++		return;
++	}
++	if (!sweet_map_phys(SWEET_PDC_SEQ_BASE, SWEET_PDC_SIZE, &seq)) {
++		IOLog("SWEET GPU: step15 pdc seq map failed\n");
++		sweet_unmap_phys(&cfg);
++		return;
++	}
++	IOLog("SWEET GPU: step15 pdc mapped\n");
++
++	/* RSC sequencer ucode (GMU wrapper registers). */
++	gmu[0x23010 / 4] = 0x01000000;	/* RSC_STATUS0_DRV0 */
++	gmu[0x2302c / 4] = 1;		/* PDC_SLAVE_ID_DRV0 */
++	gmu[0x23038 / 4] = 0;		/* HIDDEN_TCS_CMD0_DATA */
++	gmu[0x23034 / 4] = 0;		/* HIDDEN_TCS_CMD0_ADDR */
++	gmu[0x23040 / 4] = 0;		/* +2 data */
++	gmu[0x2303c / 4] = 0;		/* +2 addr */
++	gmu[0x23048 / 4] = 0x80000000;	/* +4 data */
++	gmu[0x23044 / 4] = 0;		/* +4 addr */
++	gmu[0x23400 / 4] = 0;		/* OVERRIDE_START_ADDR */
++	gmu[0x23020 / 4] = 0x4520;	/* PDC_SEQ_START_ADDR */
++	gmu[0x23024 / 4] = 0x4510;	/* PDC_MATCH_VALUE_LO */
++	gmu[0x23028 / 4] = 0x4514;	/* PDC_MATCH_VALUE_HI */
++	gmu[0x23600 / 4] = 0xa7a506a0;	/* SEQ_MEM_0 */
++	gmu[0x23604 / 4] = 0xa1e6a6e7;
++	gmu[0x23608 / 4] = 0xa2e081e1;
++	gmu[0x2360c / 4] = 0xe9a982e2;
++	gmu[0x23610 / 4] = 0x0020e8a8;
++
++	/* PDC sequence ucode. */
++	seq.r[0] = 0xfebea1e1;
++	seq.r[1] = 0xa5a4a3a2;
++	seq.r[2] = 0x8382a6e0;
++	seq.r[3] = 0xbce3e284;
++	seq.r[4] = 0x002081fc;
++
++	/* PDC TCS1: MX/GX ARC votes for the boot path. */
++	cfg.r[0x1573] = 7;		/* CMD_ENABLE_BANK */
++	cfg.r[0x1574] = 0;		/* WAIT_FOR_CMPL */
++	cfg.r[0x1572] = 0;		/* CONTROL */
++	cfg.r[0x1575] = 0x10108;	/* MSGID */
++	cfg.r[0x1576] = 0x30010;	/* ADDR: mx.lvl */
++	cfg.r[0x1577] = 1;		/* DATA */
++	cfg.r[0x1579] = 0x10108;
++	cfg.r[0x157a] = 0x30000;
++	cfg.r[0x157b] = 0;
++	cfg.r[0x157d] = 0x10108;
++	cfg.r[0x157e] = 0x30090;	/* A618 GX resource */
++	cfg.r[0x157f] = 0;
++
++	/* PDC TCS3: GX/MX wake votes. */
++	cfg.r[0x15d7] = 7;
++	cfg.r[0x15d8] = 0;
++	cfg.r[0x15d6] = 0;
++	cfg.r[0x15d9] = 0x10108;
++	cfg.r[0x15da] = 0x30010;
++	cfg.r[0x15db] = 2;
++	cfg.r[0x15dd] = 0x10108;
++	cfg.r[0x15de] = 0x30000;
++	cfg.r[0x15df] = 2;		/* A618 */
++	cfg.r[0x15e1] = 0x10108;
++	cfg.r[0x15e2] = 0x30090;
++	cfg.r[0x15e3] = 3;
++	cfg.r[0x1148] = 0;		/* SEQ_START_ADDR */
++	cfg.r[0x1140] = 0x80000001;	/* ENABLE_PDC */
++
++	IODelay(10);
++	IOLog("SWEET GPU: step15 pdc ucode loaded\n");
++	sweet_unmap_phys(&seq);
++	sweet_unmap_phys(&cfg);
++}
++
++/*
++ * Vendor a6xx_gmu_gfx_rail_on() for the qcom,gpu-quirk-hfi-use-reg path:
++ * vote GX/MX level 2 (LOW_SVS, matching the ARC votes) and handshake via
++ * the boot-slumber OOB bit.  GMU firmware is already at 0xBABEFACE here.
++ */
++static void
++sweet_gmu_rail_on(volatile uint32_t *gmu)
++{
++	uint32_t i;
++	uint32_t info;
++
++	gmu[0x8fe0 / 4] = 0;		/* BOOT_SLUMBER_OPTION = OOB */
++	gmu[0x8fe4 / 4] = 2;		/* GX_VOTE_IDX */
++	gmu[0x8fe8 / 4] = 2;		/* MX_VOTE_IDX */
++	gmu[0x14650 / 4] = (1u << 20);	/* HOST2GMU_INTR_SET boot slumber */
++	for (i = 0; i < 100000; i++) {
++		if (gmu[0x14648 / 4] & (1u << 28)) {
++			break;
++		}
++		IODelay(1);
++	}
++	info = gmu[0x14648 / 4];
++	gmu[0x14654 / 4] = (1u << 20);	/* HOST2GMU_INTR_CLR */
++	gmu[0x14644 / 4] = (1u << 28);	/* GMU2HOST_INTR_CLR */
++	IOLog("SWEET GPU: step15 rail oob=%08x\n", info);
++}
++
+ class SweetGPU : public IOService {
+ 	OSDeclareDefaultStructors(SweetGPU);
+ 
+@@ -851,10 +968,11 @@
+ 		uint32_t val;
+ 		uint32_t i;
+ 
+-		IOLog("SWEET GPU: step14 begin (no HFI alloc)\n");
++		IOLog("SWEET GPU: step15 begin (no HFI alloc)\n");
+ 
+-		/* 1. TCM retention, then the legacy CM3 ITCM image. */
++		/* 1. TCM retention, PDC/RSC ucode, then the CM3 image. */
+ 		gmu[0x14730 / 4] = 1;			/* GENERAL_7 */
++		sweet_gmu_pdc_load(gmu);
+ 		for (i = 0; i < sweet_gmu_fw_len / 4; i++) {
+ 			uint32_t w = (uint32_t)sweet_gmu_fw[4 * i] |
+ 			    ((uint32_t)sweet_gmu_fw[4 * i + 1] << 8) |
+@@ -862,7 +980,7 @@
+ 			    ((uint32_t)sweet_gmu_fw[4 * i + 3] << 24);
+ 			gmu[0x3000 / 4 + i] = w;
+ 		}
+-		IOLog("SWEET GPU: step14 fw loaded\n");
++		IOLog("SWEET GPU: step15 fw loaded\n");
+ 
+ 		/* 2. Vendor fw_start() register set (still in reset). */
+ 		gmu[0x14070 / 4] = 0;			/* FW_INIT_RESULT */
+@@ -880,12 +998,12 @@
+ 		gmu[0x1303c / 4] = 1;			/* SYS_BUS_CONFIG */
+ 		gmu[0x14300 / 4] = 0x09c40400;		/* PWR_COL_IF_CTRL */
+ 		gmu[0x143a0 / 4] = 0xf11;		/* RPMH_CTRL */
+-		IOLog("SWEET GPU: step14 regs done\n");
++		IOLog("SWEET GPU: step15 regs done\n");
+ 
+ 		/* 3. Vendor a6xx_gmu_start(): WFI config, then reset off. */
+ 		gmu[0x14008 / 4] = 0;			/* WFI_CONFIG */
+ 		gmu[0x14000 / 4] = 0;			/* CM3_SYSRESET */
+-		IOLog("SWEET GPU: step14 reset released\n");
++		IOLog("SWEET GPU: step15 reset released\n");
+ 		for (i = 0; i < 1000000; i++) {
+ 			val = gmu[0x14070 / 4];
+ 			if (val == 0xbabefaceu) {
+@@ -893,10 +1011,11 @@
+ 			}
+ 			IODelay(1);
+ 		}
+-		IOLog("SWEET GPU: step14 gmu init=%08x want=babeface\n", val);
++		IOLog("SWEET GPU: step15 gmu init=%08x want=babeface\n", val);
+ 
+-		/* 4. SPTPRAC (GX shader power) and HFI, if the GMU booted. */
++		/* 4. GX rail vote, SPTPRAC (GX shader power), and HFI. */
+ 		if (val == 0xbabefaceu) {
++			sweet_gmu_rail_on(gmu);
+ 			gmu[0x204 / 4] = 0x00778000;	/* SPTPRAC on */
+ 			for (i = 0; i < 20000; i++) {
+ 				if (gmu[0x14340 / 4] & (1u << 3)) {
+@@ -904,7 +1023,7 @@
+ 				}
+ 				IODelay(1);
+ 			}
+-			IOLog("SWEET GPU: step14 sptprac status=%08x\n",
++			IOLog("SWEET GPU: step15 sptprac status=%08x\n",
+ 			    gmu[0x14340 / 4]);
+ 
+ 			gmu[0x14618 / 4] = 1;		/* HFI_CTRL_INIT */
+@@ -914,14 +1033,14 @@
+ 				}
+ 				IODelay(1);
+ 			}
+-			IOLog("SWEET GPU: step14 hfi status=%08x qtbl=%08x\n",
++			IOLog("SWEET GPU: step15 hfi status=%08x qtbl=%08x\n",
+ 			    gmu[0x14600 / 4], gmu[0x14614 / 4]);
+ 		}
+ 
+ 		/* 5. Final GPU/GMU state; these reads are safe now. */
+-		IOLog("SWEET GPU: step14 gpu %08x %08x %08x %08x\n",
++		IOLog("SWEET GPU: step15 gpu %08x %08x %08x %08x\n",
+ 		    r[0], r[1], r[2], r[3]);
+-		IOLog("SWEET GPU: step14 gmu %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		IOLog("SWEET GPU: step15 gmu %08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 		    gmu[0], gmu[1], gmu[2], gmu[3],
+ 		    gmu[4], gmu[5], gmu[6], gmu[7]);
+ 	}
