@@ -1,0 +1,15 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -539,8 +539,10 @@
+ 		sweet_unmap_phys(&hfi);
+ 		return false;
+ 	}
+-	memset(hfi.r, 0, 0x4000);
+-	memset(log.r, 0, 0x4000);
++	for (q = 0; q < 0x4000 / 4; q++) {
++		hfi.r[q] = 0;
++		log.r[q] = 0;
++	}
+ 
+ 	/*
+ 	 * 16 KiB HFI table: 6-word table header, three 12-word queue
