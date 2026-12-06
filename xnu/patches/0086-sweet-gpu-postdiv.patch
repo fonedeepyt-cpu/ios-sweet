@@ -1,0 +1,24 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -199,6 +199,9 @@
+ 	cc[GPU_CC_PLL0_CFG_HI / 4] = 0x00002067;
+ 	cc[GPU_CC_PLL0_USER_LO / 4] = 0x1;
+ 	cc[GPU_CC_PLL0_USER_HI / 4] = 0x00004805;
++	/* out_even post-div field (bits 8-11): 1 => /2 (valid table entry) */
++	cc[GPU_CC_PLL0_USER_HI / 4] =
++	    (cc[GPU_CC_PLL0_USER_HI / 4] & ~(0xfu << 8)) | (1u << 8);
+ 	cc[GPU_CC_PLL0_TEST_HI / 4] = 0x40000000;
+ 	cc[GPU_CC_PLL0_FRAC / 4] = 0x0;
+ 	cc[GPU_CC_PLL0_MODE / 4] =
+@@ -215,9 +218,9 @@
+ 	}
+ 	cc[GPU_CC_PLL0_USER_LO / 4] |= 0x7;
+ 	cc[GPU_CC_PLL0_MODE / 4] |= PLL_OUTCTRL;
+-	IOLog("SWEET GPU: pll0 after mode=%08x status=%08x user_lo=%08x\n",
++	IOLog("SWEET GPU: pll0 after mode=%08x status=%08x user_lo=%08x user_hi=%08x\n",
+ 	    cc[GPU_CC_PLL0_MODE / 4], cc[GPU_CC_PLL0_STATUS / 4],
+-	    cc[GPU_CC_PLL0_USER_LO / 4]);
++	    cc[GPU_CC_PLL0_USER_LO / 4], cc[GPU_CC_PLL0_USER_HI / 4]);
+ 
+ 	IOLog("SWEET GPU: gfx3d before cmd=%08x cfg=%08x branch=%08x\n",
+ 	    cc[GPU_CC_GFX3D_CMD / 4], cc[GPU_CC_GFX3D_CFG / 4],
