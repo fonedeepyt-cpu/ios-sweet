@@ -1,0 +1,66 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -64,7 +64,9 @@
+ #define GPU_GMU_SIZE         0x00031000ULL
+ #define GCC_GPU_GPLL0_REG    0x52000
+ #define GCC_GPU_GPLL0_HALT   0x52004
++#define GCC_GPU_BCR          0x71000
+ #define GCC_GPU_CFG_AHB      0x71004
++#define GCC_GPU_MISC         0x71028
+ #define GCC_GPU_MEMNOC       0x7100c
+ #define GCC_GPU_SNOC         0x71018
+ #define GCC_GPU_VS           0x7a04c
+@@ -557,6 +559,17 @@
+ 		 * gcc_gpu_cfg_ahb_clk (0x71004 bit 0), the parent of the
+ 		 * GPUCC AHB clock.
+ 		 */
++		IOLog("SWEET GPU: gcc gpu before bcr=%08x misc=%08x gpll0_en=%08x status=%08x\n",
++		    gcc[GCC_GPU_BCR / 4], gcc[GCC_GPU_MISC / 4],
++		    gcc[0x52010 / 4], gcc[0x24 / 4]);
++		/* Deassert the GCC GPU block reset. */
++		gcc[GCC_GPU_BCR / 4] &= ~1u;
++		/*
++		 * gcc-atoll's probe disables the GPLL0 active input with 0x3;
++		 * clear bits 0/1/16 so GPLL0 and GPLL0_DIV actually reach the
++		 * GPU branches.
++		 */
++		gcc[GCC_GPU_MISC / 4] &= ~0x00010003u;
+ 		gcc[GCC_GPU_CFG_AHB / 4] |= 1u;
+ 		gcc[0x52010 / 4] |= 1u;		/* gpll0 enable */
+ 		gcc[GCC_GPU_GPLL0_REG / 4] |= (1u << 15) | (1u << 16);
+@@ -564,9 +577,10 @@
+ 		gcc[GCC_GPU_SNOC / 4] |= 1u;
+ 		gcc[GCC_GPU_VS / 4] |= 1u;
+ 		IODelay(10);
+-		IOLog("SWEET GPU: gcc gpu 0x52000=%08x 0x52004=%08x gpll0=%08x/%08x cfg_ahb=%08x memnoc=%08x snoc=%08x vs=%08x\n",
++		IOLog("SWEET GPU: gcc gpu after bcr=%08x misc=%08x gpll0_en=%08x status=%08x l=%08x 0x52000=%08x 0x52004=%08x cfg_ahb=%08x memnoc=%08x snoc=%08x vs=%08x\n",
++		    gcc[GCC_GPU_BCR / 4], gcc[GCC_GPU_MISC / 4],
++		    gcc[0x52010 / 4], gcc[0x24 / 4], gcc[0x00 / 4],
+ 		    gcc[GCC_GPU_GPLL0_REG / 4], gcc[GCC_GPU_GPLL0_HALT / 4],
+-		    gcc[0x52010 / 4], gcc[0x52024 / 4],
+ 		    gcc[GCC_GPU_CFG_AHB / 4], gcc[GCC_GPU_MEMNOC / 4],
+ 		    gcc[GCC_GPU_SNOC / 4], gcc[GCC_GPU_VS / 4]);
+ 	}
+@@ -708,9 +722,9 @@
+ 		cc[GPU_CC_GX_VSENSE / 4] |= 1u;
+ 
+ 		/* GX GDSC: sw reset, AON reset, clamp off, clear collapse. */
+-		SweetRegs gx;
+-		if (sweet_map_phys(0x5091000, 0x2000, &gx)) {
+-			volatile uint32_t *g = gx.r;
++		{
++			/* cc is the GPUCC mapping at 0x5090000. */
++			volatile uint32_t *g = cc;
+ 			uint32_t v;
+ 
+ 			IOLog("SWEET GPU: step8 gdsc before gdscr=%08x cfg=%08x hw=%08x dom=%08x sw=%08x\n",
+@@ -744,9 +758,6 @@
+ 			IOLog("SWEET GPU: step8 gdsc after gdscr=%08x cfg=%08x hw=%08x dom=%08x sw=%08x\n",
+ 			    g[GPU_CC_GX_GDSCR / 4], g[0x1010 / 4],
+ 			    g[0x1540 / 4], g[0x1508 / 4], g[0x1008 / 4]);
+-			sweet_unmap_phys(&gx);
+-		} else {
+-			IOLog("SWEET GPU: step8 gdsc map failed\n");
+ 		}
+ 
+ 		cc[GPU_CC_GX_GFX3D / 4] |= 1u;
