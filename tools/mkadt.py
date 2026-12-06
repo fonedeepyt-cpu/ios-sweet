@@ -29,6 +29,7 @@ SOC_BASE = 0x01000000
 GICD, GICD_SIZE = 0x17a00000, 0x10000
 GICR, GICR_SIZE = 0x17a60000, 0x100000
 FB, FB_SIZE = 0x9c000000, 0x1700000
+GPU, GPU_SIZE = 0x05000000, 0x40000
 SWEET_ECID = 0x5357454554000001  # 'SWEET' + 1, synthetic
 FB_W, FB_H, FB_STRIDE = 1080, 2400, 1080 * 4
 # Internal UFS host (ufshc@1d84000 "ufs_mem"); QEMU virt has none
@@ -187,6 +188,15 @@ def build(seed=None, qemu=False, highmem=False):
             ('compatible', cstr('sweet,display')),
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
+        ]),
+        # A618 GPU (step 1: probe only; no gx power/firmware yet). The
+        # address is relative to the /arm-io ranges base (SOC_BASE).
+        node('gpu0', [
+            ph(),
+            ('device_type', cstr('gpu')),
+            ('compatible', cstr('sweet,gpu')),
+            ('reg', u64(GPU - SOC_BASE, GPU_SIZE)),
+            ('chip-id', u32(0x6010800)),
         ])])
 
     fbcon = node('sweet-fbcon', [

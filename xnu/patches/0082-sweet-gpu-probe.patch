@@ -1,0 +1,201 @@
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -15,6 +15,7 @@
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/SweetGPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -68,6 +68,16 @@
+     "     'IONameMatch'     = 'sweet,display';"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetGPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,gpu';"
++    "   },"
++    "   {"
++    "     'IOClass'         = AGXAccelerator;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AGXAccelerator;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetHIDButtons;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetHIDButtons;"
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -0,0 +1,169 @@
++/*
++ * SWEET A618 GPU bring-up, step 1: probe + dummy AGX accelerator.
++ *
++ * The stock Android device tree exposes the Adreno 618 as:
++ *   kgsl-3d0@5000000  (0x40000)   GPU CX registers
++ *   gmu@506a000       (0x31000)   GMU
++ *   arm,smmu-kgsl@5040000          GPU SMMU
++ *   chipid 0x6010800, firmware a618_gmu.bin / a630_sqe.fw
++ *
++ * This first step is deliberately read-only: map the GPU register block and
++ * log what is readable. The AGXAccelerator service is a dummy whose user
++ * client logs the selectors Metal/backboardd send, so the ABI can be
++ * reversed without touching the installed system (the test shim only).
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++
++#define SWEET_GPU_BASE  0x05000000ULL
++#define SWEET_GPU_SIZE  0x00040000ULL
++
++class SweetGPU : public IOService {
++	OSDeclareDefaultStructors(SweetGPU);
++
++	IOMemoryMap *fMap;
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetGPU, IOService);
++
++bool
++SweetGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fMap = NULL;
++
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
++	    (IOPhysicalAddress)SWEET_GPU_BASE, (IOByteCount)SWEET_GPU_SIZE,
++	    kIODirectionInOut);
++	if (md == NULL) {
++		IOLog("SWEET GPU: no memory descriptor\n");
++		return false;
++	}
++	fMap = md->map(kIOMapInhibitCache);
++	md->release();
++	if (fMap == NULL) {
++		IOLog("SWEET GPU: map failed\n");
++		return false;
++	}
++
++	volatile uint32_t *r = (volatile uint32_t *)fMap->getVirtualAddress();
++	IOLog("SWEET GPU: A618 probe %08x %08x %08x %08x\n",
++	    r[0], r[1], r[2], r[3]);
++	IOLog("SWEET GPU: rbbm %08x %08x %08x\n",
++	    r[0x10 / 4], r[0x100 / 4], r[0x1000 / 4]);
++	return true;
++}
++
++void
++SweetGPU::stop(IOService *provider)
++{
++	if (fMap != NULL) {
++		fMap->release();
++		fMap = NULL;
++	}
++	IOService::stop(provider);
++}
++
++void
++SweetGPU::free(void)
++{
++	if (fMap != NULL) {
++		fMap->release();
++		fMap = NULL;
++	}
++	IOService::free();
++}
++
++/*
++ * The iOS Metal/backboardd stack looks for IOServiceMatching("AGXAccelerator")
++ * (and IOAcceleratorES/IOAcceleratorESLegacy). Publishing this service makes
++ * the lookup succeed; the user client logs every selector it receives.
++ */
++class AGXAccelerator : public IOService {
++	OSDeclareDefaultStructors(AGXAccelerator);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AGXAccelerator, IOService);
++
++bool
++AGXAccelerator::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AGXAcceleratorUserClient");
++	registerService();
++	IOLog("SWEET AGX: dummy AGXAccelerator published\n");
++	return true;
++}
++
++class AGXAcceleratorUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(AGXAcceleratorUserClient);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID,
++	    UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AGXAcceleratorUserClient, IOUserClient);
++
++bool
++AGXAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID,
++    UInt32 type)
++{
++	return IOUserClient::initWithTask(owningTask, securityID, type);
++}
++
++bool
++AGXAcceleratorUserClient::start(IOService *provider)
++{
++	return IOUserClient::start(provider);
++}
++
++IOReturn
++AGXAcceleratorUserClient::externalMethod(uint32_t selector,
++    IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
++    OSObject *target, void *reference)
++{
++	unsigned long long si0 = 0, si1 = 0, si2 = 0;
++
++	(void)dispatch;
++	(void)target;
++	(void)reference;
++
++	if (args->scalarInputCount > 0) {
++		si0 = (unsigned long long)args->scalarInput[0];
++	}
++	if (args->scalarInputCount > 1) {
++		si1 = (unsigned long long)args->scalarInput[1];
++	}
++	if (args->scalarInputCount > 2) {
++		si2 = (unsigned long long)args->scalarInput[2];
++	}
++	IOLog("SWEET AGX: sel %u sic %u si 0x%llx 0x%llx 0x%llx sis %u sos %u\n",
++	    selector, args->scalarInputCount, si0, si1, si2,
++	    (unsigned)args->structureInputSize,
++	    (unsigned)args->structureOutputSize);
++	return kIOReturnUnsupported;
++}
++
++#endif /* ARM64_BOARD_CONFIG_SWEET */
