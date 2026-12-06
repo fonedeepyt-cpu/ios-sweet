@@ -1,0 +1,98 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -41,6 +41,26 @@
+ #define GPU_CC_GX_GMU     0x1064
+ #define GPU_CC_GX_GFX3D   0x1054
+ 
++/* Fabia PLL0 (GPUCC base + 0x0) and gfx3d_clk_src RCG (base + 0x101c) */
++#define GPU_CC_PLL0_MODE     0x0000
++#define GPU_CC_PLL0_L_VAL    0x0004
++#define GPU_CC_PLL0_CAL_L    0x0008
++#define GPU_CC_PLL0_USER_LO  0x000c
++#define GPU_CC_PLL0_USER_HI  0x0010
++#define GPU_CC_PLL0_CFG_LO   0x0014
++#define GPU_CC_PLL0_CFG_HI   0x0018
++#define GPU_CC_PLL0_TEST_HI  0x0020
++#define GPU_CC_PLL0_STATUS   0x0024
++#define GPU_CC_PLL0_OPMODE   0x002c
++#define GPU_CC_PLL0_FRAC     0x0038
++#define GPU_CC_GFX3D_CMD     0x101c
++#define GPU_CC_GFX3D_CFG     0x1020
++
++#define PLL_OUTCTRL          (1u << 0)
++#define PLL_RESET_N          (1u << 2)
++#define PLL_HW_UPDATE_BYPASS (1u << 23)
++#define PLL_LOCK_DET         (1u << 31)
++
+ class SweetGPU : public IOService {
+ 	OSDeclareDefaultStructors(SweetGPU);
+ 
+@@ -163,6 +183,55 @@
+ 	    cc[GPU_CC_GX_GMU / 4], cc[GPU_CC_GX_VSENSE / 4]);
+ 	IOLog("SWEET GPU: after gx power %08x %08x %08x %08x\n",
+ 	    r[0], r[1], r[2], r[3]);
++
++	/*
++	 * Step 4: Fabia PLL0 + gfx3d_clk_src RCG + gx_gfx3d branch.
++	 * PLL0 VCO = 19.2MHz * (L + alpha/65536) = ~345.6MHz (l=0x12,
++	 * alpha=0xC000); the out_even postdiv comes from USER_CTL_HI.
++	 * gfx3d_clk_src source = P_CRC_DIV (parent_map_2 index 1,
++	 * crc_div -> pll0_out_even), pre_div=1.
++	 */
++	IOLog("SWEET GPU: pll0 before mode=%08x status=%08x\n",
++	    cc[GPU_CC_PLL0_MODE / 4], cc[GPU_CC_PLL0_STATUS / 4]);
++	cc[GPU_CC_PLL0_L_VAL / 4] = 0x12;
++	cc[GPU_CC_PLL0_CAL_L / 4] = 0x3f;
++	cc[GPU_CC_PLL0_CFG_LO / 4] = 0x20485699;
++	cc[GPU_CC_PLL0_CFG_HI / 4] = 0x00002067;
++	cc[GPU_CC_PLL0_USER_LO / 4] = 0x1;
++	cc[GPU_CC_PLL0_USER_HI / 4] = 0x00004805;
++	cc[GPU_CC_PLL0_TEST_HI / 4] = 0x40000000;
++	cc[GPU_CC_PLL0_FRAC / 4] = 0x0;
++	cc[GPU_CC_PLL0_MODE / 4] =
++	    (cc[GPU_CC_PLL0_MODE / 4] | PLL_HW_UPDATE_BYPASS | PLL_RESET_N) &
++	    ~PLL_OUTCTRL;
++	cc[GPU_CC_PLL0_OPMODE / 4] = 0x0;
++	IODelay(10);
++	cc[GPU_CC_PLL0_OPMODE / 4] = 0x1;
++	for (int i = 0; i < 2000; i++) {
++		if (cc[GPU_CC_PLL0_STATUS / 4] & PLL_LOCK_DET) {
++			break;
++		}
++		IODelay(1);
++	}
++	cc[GPU_CC_PLL0_USER_LO / 4] |= 0x7;
++	cc[GPU_CC_PLL0_MODE / 4] |= PLL_OUTCTRL;
++	IOLog("SWEET GPU: pll0 after mode=%08x status=%08x user_lo=%08x\n",
++	    cc[GPU_CC_PLL0_MODE / 4], cc[GPU_CC_PLL0_STATUS / 4],
++	    cc[GPU_CC_PLL0_USER_LO / 4]);
++
++	IOLog("SWEET GPU: gfx3d before cmd=%08x cfg=%08x branch=%08x\n",
++	    cc[GPU_CC_GFX3D_CMD / 4], cc[GPU_CC_GFX3D_CFG / 4],
++	    cc[GPU_CC_GX_GFX3D / 4]);
++	/* CFG_RCGR: src_sel=1 (P_CRC_DIV) << 8 | pre_div=1 */
++	cc[GPU_CC_GFX3D_CFG / 4] = (1u << 8) | 1u;
++	/* CMD_RCGR: CFG_UPDATE=1, clear force-enable */
++	cc[GPU_CC_GFX3D_CMD / 4] = 0x1;
++	cc[GPU_CC_GX_GFX3D / 4] |= 1u;
++	IOLog("SWEET GPU: gfx3d after cmd=%08x cfg=%08x branch=%08x\n",
++	    cc[GPU_CC_GFX3D_CMD / 4], cc[GPU_CC_GFX3D_CFG / 4],
++	    cc[GPU_CC_GX_GFX3D / 4]);
++	IOLog("SWEET GPU: after gfx3d clock %08x %08x %08x %08x\n",
++	    r[0], r[1], r[2], r[3]);
+ 	return true;
+ }
+ 
+@@ -289,6 +358,12 @@
+ 		memset(args->structureOutput, 0, 64);
+ 		ret = kIOReturnSuccess;
+ 	}
++	/* Selector 4 asks for a 32-byte blob. */
++	if (selector == 4 && args->structureOutput != NULL &&
++	    args->structureOutputSize >= 32) {
++		memset(args->structureOutput, 0, 32);
++		ret = kIOReturnSuccess;
++	}
+ 	return ret;
+ }
+ 
