@@ -1,0 +1,207 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -842,81 +842,116 @@
+ 		    gmu[4], gmu[5], gmu[6], gmu[7]);
+ 
+ 		/*
+-		 * Step 12: the first GMU registers are reserved/zero even when
+-		 * the block is alive.  Probe the CM3/DTCM/HFI registers and, if
+-		 * the GMU responds, load the a618 CM3 firmware into ITCM.
++		 * Step 13: the vendor A618 GMU cold-boot sequence.  Do not
++		 * read CM3/DTCM/HFI registers before the core is out of
++		 * reset: such a read can raise an external abort and panic
++		 * the kernel.  All writes below are the ones the vendor
++		 * driver performs while the CM3 is still held in reset.
+ 		 */
+-		uint32_t gmu_sysreset = gmu[0x14000 / 4];
+-		uint32_t gmu_init = gmu[0x14070 / 4];
+-		uint32_t gmu_dtcm = gmu[0x7ff8 / 4];
+-		uint32_t gmu_ao = gmu[0x24c14 / 4];
+-		uint32_t gmu_hfi = gmu[0x14600 / 4];
+-		uint32_t gmu_qtbl = gmu[0x14614 / 4];
+-
+-		IOLog("SWEET GPU: step12 gmu probe sysreset=%08x init=%08x dtcm=%08x ao=%08x hfi=%08x qtbl=%08x\n",
+-		    gmu_sysreset, gmu_init, gmu_dtcm, gmu_ao, gmu_hfi, gmu_qtbl);
+-
+-		if (gmu_dtcm != 0 && gmu_dtcm != 0xffffffff) {
+-			IOPhysicalAddress hfi_phys = 0;
+-			IOPhysicalAddress log_phys = 0;
+-			void *hfi = IOMallocContiguous(0x4000, 0x4000,
+-			    &hfi_phys);
+-			void *log = IOMallocContiguous(0x4000, 0x4000,
+-			    &log_phys);
+-			uint32_t mask, reset_val, val;
+-			uint32_t i;
+-
+-			if (hfi != NULL) {
+-				memset(hfi, 0, 0x4000);
+-			}
+-			if (log != NULL) {
+-				memset(log, 0, 0x4000);
+-			}
+-			IOLog("SWEET GPU: step12 hfi phys=%08llx log phys=%08llx\n",
+-			    (unsigned long long)hfi_phys,
+-			    (unsigned long long)log_phys);
+-
+-			/* Keep the CM3 TCM alive across the reset. */
+-			gmu[0x14730 / 4] = 1;
+-
+-			for (i = 0; i < sweet_gmu_fw_len / 4; i++) {
+-				uint32_t w = (uint32_t)sweet_gmu_fw[4 * i] |
+-				    ((uint32_t)sweet_gmu_fw[4 * i + 1] << 8) |
+-				    ((uint32_t)sweet_gmu_fw[4 * i + 2] << 16) |
+-				    ((uint32_t)sweet_gmu_fw[4 * i + 3] << 24);
+-				gmu[0x3000 / 4 + i] = w;
+-			}
+-
+-			gmu[0x14070 / 4] = 0;		/* FW_INIT_RESULT */
+-			gmu[0x14004 / 4] = 0x02;	/* CM3_BOOT_CONFIG */
+-			gmu[0x14610 / 4] = 1;		/* HFI_QTBL_INFO */
+-			gmu[0x14614 / 4] = hfi_phys < 0x100000000ULL ?
+-			    (uint32_t)hfi_phys : 0;
+-			gmu[0x24c44 / 4] = 0x802800a0;	/* AHB_FENCE_RANGE_0 */
+-			gmu[0x140b4 / 4] = 0x4052;	/* CM3_CFG */
+-			gmu[0x14608 / 4] = 0x06010800;	/* HFI_SFR_ADDR chipid */
+-			if (log_phys != 0 && log_phys < 0x100000000ULL) {
+-				gmu[0x14400 / 4] = (uint32_t)log_phys | 3u;
++		IOPhysicalAddress hfi_phys = 0;
++		IOPhysicalAddress log_phys = 0;
++		void *hfi = IOMallocContiguous(0x4000, 0x4000, &hfi_phys);
++		void *log = IOMallocContiguous(0x4000, 0x4000, &log_phys);
++		uint32_t val;
++		uint32_t i;
++
++		if (hfi != NULL) {
++			uint32_t *tab = (uint32_t *)hfi;
++			uint32_t q;
++
++			memset(hfi, 0, 0x4000);
++			/*
++			 * 16 KiB HFI table: 6-word table header, three
++			 * 12-word queue headers, then one 4 KiB ring per
++			 * queue at 0x1000/0x2000/0x3000.
++			 */
++			tab[0] = 0;		/* version */
++			tab[1] = 6 + 3 * 12;	/* size in dwords */
++			tab[2] = 6;		/* qhdr0_offset */
++			tab[3] = 12;		/* qhdr_size */
++			tab[4] = 3;		/* num_queues */
++			tab[5] = 3;		/* active_queues */
++			for (q = 0; q < 3; q++) {
++				uint32_t *h = &tab[6 + q * 12];
++				uint32_t qphys =
++				    hfi_phys < 0x100000000ULL ?
++				    (uint32_t)hfi_phys + 0x1000 * (q + 1) : 0;
++
++				h[0] = 1;	/* status */
++				h[1] = qphys;	/* iova */
++				h[2] = (10u << 8) |
++				    (q == 0 ? 0 : (q == 1 ? 4 : 5));
++				h[3] = 0x1000 >> 2;
++				h[4] = 0;	/* msg_size */
++				h[5] = 0;	/* dropped */
++				h[6] = 1;	/* rx_watermark */
++				h[7] = 1;	/* tx_watermark */
++				h[8] = 1;	/* rx_request */
++				h[9] = 0;	/* tx_request */
++				h[10] = 0;	/* read_index */
++				h[11] = 0;	/* write_index */
+ 			}
++		}
++		if (log != NULL) {
++			memset(log, 0, 0x4000);
++		}
++		IOLog("SWEET GPU: step13 hfi phys=%08llx log phys=%08llx\n",
++		    (unsigned long long)hfi_phys,
++		    (unsigned long long)log_phys);
++
++		/* 1. TCM retention, then the legacy CM3 ITCM image. */
++		gmu[0x14730 / 4] = 1;			/* GENERAL_7 */
++		for (i = 0; i < sweet_gmu_fw_len / 4; i++) {
++			uint32_t w = (uint32_t)sweet_gmu_fw[4 * i] |
++			    ((uint32_t)sweet_gmu_fw[4 * i + 1] << 8) |
++			    ((uint32_t)sweet_gmu_fw[4 * i + 2] << 16) |
++			    ((uint32_t)sweet_gmu_fw[4 * i + 3] << 24);
++			gmu[0x3000 / 4 + i] = w;
++		}
+ 
+-			mask = (gmu_dtcm <= 0x20010004) ? 0xffffffffu :
+-			    0x1ffu;
+-			reset_val = (gmu_dtcm <= 0x20010004) ?
+-			    0xbabefaceu : 0x100u;
++		/* 2. Vendor fw_start() register set (still in reset). */
++		gmu[0x14070 / 4] = 0;			/* FW_INIT_RESULT */
++		gmu[0x14004 / 4] = 0x02;		/* CM3_BOOT_CONFIG */
++		gmu[0x14610 / 4] = 1;			/* HFI_QTBL_INFO */
++		gmu[0x14614 / 4] = hfi_phys < 0x100000000ULL ?
++		    (uint32_t)hfi_phys : 0;
++		gmu[0x24c44 / 4] = 0x80a008a0;		/* AHB_FENCE_RANGE_0 */
++		gmu[0x140b4 / 4] = 0x4052;		/* CM3_CFG */
++		gmu[0x14608 / 4] = 0x06018000;		/* HFI_SFR_ADDR chipid */
++		if (log_phys != 0 && log_phys < 0x100000000ULL) {
++			gmu[0x14400 / 4] = (uint32_t)log_phys | 3u;
++		}
+ 
+-			gmu[0x14000 / 4] = 1;		/* CM3_SYSRESET */
++		/* a6xx_gmu_power_config(): caches, bus, power counter, RPMh. */
++		gmu[0x13000 / 4] = 1;			/* ICACHE_CONFIG */
++		gmu[0x13004 / 4] = 1;			/* DCACHE_CONFIG */
++		gmu[0x1303c / 4] = 1;			/* SYS_BUS_CONFIG */
++		gmu[0x14300 / 4] = 0x09c40400;		/* PWR_COL_IF_CTRL */
++		gmu[0x143a0 / 4] = 0xf11;		/* RPMH_CTRL */
++
++		/* 3. Vendor a6xx_gmu_start(): WFI config, then reset off. */
++		gmu[0x14008 / 4] = 0;			/* WFI_CONFIG */
++		gmu[0x14000 / 4] = 0;			/* CM3_SYSRESET */
++		for (i = 0; i < 1000000; i++) {
++			val = gmu[0x14070 / 4];
++			if (val == 0xbabefaceu) {
++				break;
++			}
+ 			IODelay(1);
+-			gmu[0x14000 / 4] = 0;
++		}
++		IOLog("SWEET GPU: step13 gmu init=%08x want=babeface\n", val);
+ 
+-			for (i = 0; i < 1000000; i++) {
+-				val = gmu[0x14070 / 4];
+-				if ((val & mask) == reset_val) {
++		/* 4. SPTPRAC (GX shader power) and HFI, if the GMU booted. */
++		if (val == 0xbabefaceu) {
++			gmu[0x204 / 4] = 0x00778000;	/* SPTPRAC on */
++			for (i = 0; i < 20000; i++) {
++				if (gmu[0x14340 / 4] & (1u << 3)) {
+ 					break;
+ 				}
+ 				IODelay(1);
+ 			}
+-			IOLog("SWEET GPU: step12 gmu init=%08x want=%08x/%08x sysreset=%08x\n",
+-			    val, reset_val, mask, gmu[0x14000 / 4]);
++			IOLog("SWEET GPU: step13 sptprac status=%08x\n",
++			    gmu[0x14340 / 4]);
+ 
+ 			gmu[0x14618 / 4] = 1;		/* HFI_CTRL_INIT */
+ 			for (i = 0; i < 100000; i++) {
+@@ -925,13 +960,16 @@
+ 				}
+ 				IODelay(1);
+ 			}
+-			IOLog("SWEET GPU: step12 hfi status=%08x qtbl=%08x gmu=%08x %08x %08x %08x\n",
+-			    gmu[0x14600 / 4], gmu[0x14614 / 4],
+-			    gmu[0x14070 / 4], gmu[0x24c14 / 4],
+-			    gmu[0x7ff8 / 4], gmu[0x14000 / 4]);
+-		} else {
+-			IOLog("SWEET GPU: step12 gmu not responding; skip firmware\n");
++			IOLog("SWEET GPU: step13 hfi status=%08x qtbl=%08x\n",
++			    gmu[0x14600 / 4], gmu[0x14614 / 4]);
+ 		}
++
++		/* 5. Final GPU/GMU state; these reads are safe now. */
++		IOLog("SWEET GPU: step13 gpu %08x %08x %08x %08x\n",
++		    r[0], r[1], r[2], r[3]);
++		IOLog("SWEET GPU: step13 gmu %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		    gmu[0], gmu[1], gmu[2], gmu[3],
++		    gmu[4], gmu[5], gmu[6], gmu[7]);
+ 	}
+ 	return true;
+ }
