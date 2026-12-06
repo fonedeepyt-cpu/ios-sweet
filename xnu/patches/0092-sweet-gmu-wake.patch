@@ -1,0 +1,70 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -128,6 +128,19 @@
+ 	m->r = NULL;
+ }
+ 
++/*
++ * The vendor GPUCC probe programs the CX_GMU CBCR wake/sleep handshake
++ * fields to 0xF/0xF (bits 8-11 and 4-7).  Without them the GMU branch can
++ * read "on" while its clock is still gated, and every GMU register reads 0.
++ */
++static void
++sweet_cx_gmu_wake(volatile uint32_t *cc)
++{
++	uint32_t v = cc[GPU_CC_CX_GMU / 4];
++
++	cc[GPU_CC_CX_GMU / 4] = (v & ~0xff0u) | 0xff0u | 1u;
++}
++
+ static bool
+ sweet_res_id_match(const void *p, const char *name)
+ {
+@@ -613,7 +626,7 @@
+ 	    cc[GPU_CC_CX_GMU / 4], cc[GPU_CC_GX_GMU / 4]);
+ 	cc[GPU_CC_GMU_CLK_CFG / 4] = (6u << 8) | 1u;
+ 	cc[GPU_CC_GMU_CLK_CMD / 4] = 0x1;
+-	cc[GPU_CC_CX_GMU / 4] |= 1u;
++	sweet_cx_gmu_wake(cc);
+ 	cc[GPU_CC_GX_GMU / 4] |= 1u;
+ 	IOLog("SWEET GPU: gmu after clk_cmd=%08x clk_cfg=%08x cx=%08x gx=%08x\n",
+ 	    cc[GPU_CC_GMU_CLK_CMD / 4], cc[GPU_CC_GMU_CLK_CFG / 4],
+@@ -746,7 +759,7 @@
+ 		cc[GPU_CC_AHB_CLK / 4] |= 1u;
+ 		cc[GPU_CC_CX_APB / 4] |= 1u;
+ 		cc[GPU_CC_CX_SNOC / 4] |= 1u;
+-		cc[GPU_CC_CX_GMU / 4] |= 1u;
++		sweet_cx_gmu_wake(cc);
+ 		cc[GPU_CC_CX_GFX3D / 4] |= 1u;
+ 		cc[GPU_CC_CX_GFX3D_SLV / 4] |= 1u;
+ 		cc[GPU_CC_GX_CXO / 4] |= 1u;
+@@ -797,6 +810,29 @@
+ 		IOLog("SWEET GPU: step8 branch gfx3d=%08x gx_gmu=%08x cx_gmu=%08x cx_gfx3d=%08x\n",
+ 		    cc[GPU_CC_GX_GFX3D / 4], cc[GPU_CC_GX_GMU / 4],
+ 		    cc[GPU_CC_CX_GMU / 4], cc[GPU_CC_CX_GFX3D / 4]);
++		IOLog("SWEET GPU: step11 cx_gmu=%08x gmu=%08x %08x %08x %08x\n",
++		    cc[GPU_CC_CX_GMU / 4], gmu[0], gmu[1], gmu[2], gmu[3]);
++		if (gmu[0] == 0 && gmu[1] == 0 &&
++		    gmu[2] == 0 && gmu[3] == 0) {
++			/* Last resort: run the GMU RCG from the always-on CXO. */
++			IOLog("SWEET GPU: step11 gmu CXO fallback\n");
++			cc[GPU_CC_GMU_CLK_CFG / 4] = (0u << 8) | 1u;
++			cc[GPU_CC_GMU_CLK_CMD / 4] |= 1u;
++			for (int i = 0; i < 1000; i++) {
++				if (!(cc[GPU_CC_GMU_CLK_CMD / 4] & 1u)) {
++					break;
++				}
++				IODelay(1);
++			}
++			sweet_cx_gmu_wake(cc);
++			cc[GPU_CC_GX_GMU / 4] |= 1u;
++			IODelay(200);
++			IOLog("SWEET GPU: step11 gmu after CXO cmd=%08x cfg=%08x gx=%08x cx=%08x regs=%08x %08x %08x %08x\n",
++			    cc[GPU_CC_GMU_CLK_CMD / 4],
++			    cc[GPU_CC_GMU_CLK_CFG / 4],
++			    cc[GPU_CC_GX_GMU / 4], cc[GPU_CC_CX_GMU / 4],
++			    gmu[0], gmu[1], gmu[2], gmu[3]);
++		}
+ 		IOLog("SWEET GPU: step8 gpu %08x %08x %08x %08x\n",
+ 		    r[0], r[1], r[2], r[3]);
+ 		IOLog("SWEET GPU: step8 gmu %08x %08x %08x %08x %08x %08x %08x %08x\n",
