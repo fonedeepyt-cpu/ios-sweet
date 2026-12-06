@@ -1,0 +1,72 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -34,6 +34,12 @@
+ #define GPU_CC_CX_SNOC    0x108c
+ #define GPU_CC_CX_GMU     0x1098
+ #define GPU_CC_CX_GFX3D   0x10a4
++#define GPU_CC_GX_GDSCR   0x100c
++#define GPU_CC_GX_CFG     0x1010
++#define GPU_CC_GX_CXO     0x1060
++#define GPU_CC_GX_VSENSE  0x1058
++#define GPU_CC_GX_GMU     0x1064
++#define GPU_CC_GX_GFX3D   0x1054
+ 
+ class SweetGPU : public IOService {
+ 	OSDeclareDefaultStructors(SweetGPU);
+@@ -120,6 +126,43 @@
+ 	    cc[GPU_CC_CX_APB / 4], cc[GPU_CC_CX_SNOC / 4]);
+ 	IOLog("SWEET GPU: after power %08x %08x %08x %08x\n",
+ 	    r[0], r[1], r[2], r[3]);
++
++	/*
++	 * Step 3: GX core domain. 0x5000000 (RBBM) is in GX. The GX GDSC's
++	 * parent is vdd_gfx = RPMh ARC gfx.lvl; core_root_clk is the
++	 * gpu_cc_gx_gfx3d_clk branch (0x1054, source gfx3d_clk_src / PLL0).
++	 * CHI: the PLL/RCG configuration comes after this diagnostic if the
++	 * GDSC does not power up.
++	 */
++	IOLog("SWEET GPU: gx before gdscr=%08x cfg=%08x gfx3d=%08x cxo=%08x gmu=%08x vsense=%08x\n",
++	    cc[GPU_CC_GX_GDSCR / 4], cc[GPU_CC_GX_CFG / 4],
++	    cc[GPU_CC_GX_GFX3D / 4], cc[GPU_CC_GX_CXO / 4],
++	    cc[GPU_CC_GX_GMU / 4], cc[GPU_CC_GX_VSENSE / 4]);
++
++	/* Re-issue the CX bus clock enables now that the CX GDSC is on. */
++	cc[GPU_CC_AHB_CLK / 4] |= 1u;
++	cc[GPU_CC_CX_APB / 4] |= 1u;
++	cc[GPU_CC_CX_SNOC / 4] |= 1u;
++	/* GX root/AON clocks (the core source itself is not configured yet). */
++	cc[GPU_CC_GX_CXO / 4] |= 1u;
++	cc[GPU_CC_GX_VSENSE / 4] |= 1u;
++	cc[GPU_CC_GX_GMU / 4] |= 1u;
++	cc[GPU_CC_GX_GFX3D / 4] |= 1u;
++
++	/* gpu_gx_gdsc: clear SW_COLLAPSE, poll cfg POWER_UP_COMPLETE bit16 */
++	cc[GPU_CC_GX_GDSCR / 4] &= ~1u;
++	for (int i = 0; i < 2000; i++) {
++		if (cc[GPU_CC_GX_CFG / 4] & (1u << 16)) {
++			break;
++		}
++		IODelay(1);
++	}
++	IOLog("SWEET GPU: gx after gdscr=%08x cfg=%08x gfx3d=%08x cxo=%08x gmu=%08x vsense=%08x\n",
++	    cc[GPU_CC_GX_GDSCR / 4], cc[GPU_CC_GX_CFG / 4],
++	    cc[GPU_CC_GX_GFX3D / 4], cc[GPU_CC_GX_CXO / 4],
++	    cc[GPU_CC_GX_GMU / 4], cc[GPU_CC_GX_VSENSE / 4]);
++	IOLog("SWEET GPU: after gx power %08x %08x %08x %08x\n",
++	    r[0], r[1], r[2], r[3]);
+ 	return true;
+ }
+ 
+@@ -240,6 +283,12 @@
+ 		memset(args->structureOutput, 0, 536);
+ 		ret = kIOReturnSuccess;
+ 	}
++	/* Selector 0 follows selector 2; it asks for a 64-byte blob. */
++	if (selector == 0 && args->structureOutput != NULL &&
++	    args->structureOutputSize >= 64) {
++		memset(args->structureOutput, 0, 64);
++		ret = kIOReturnSuccess;
++	}
+ 	return ret;
+ }
+ 
