@@ -1,0 +1,28 @@
+--- a/iokit/Kernel/arm/SweetGPU.cpp
++++ b/iokit/Kernel/arm/SweetGPU.cpp
+@@ -303,6 +303,25 @@
+ 		IOLog("SWEET GPU: gmu regs %08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 		    gmu[0], gmu[1], gmu[2], gmu[3],
+ 		    gmu[4], gmu[5], gmu[6], gmu[7]);
++
++		/* Step 7: re-issue the GX GMU/GX root branches now that the
++		 * GMU clock and GCC GPU clocks are up; read both CBCRs, the
++		 * GPU RBBM and the GMU registers again. */
++		IOLog("SWEET GPU: step7 gx_gmu=%08x gfx3d=%08x gmu_clk=%08x/%08x\n",
++		    cc[GPU_CC_GX_GMU / 4], cc[GPU_CC_GX_GFX3D / 4],
++		    cc[GPU_CC_GMU_CLK_CMD / 4], cc[GPU_CC_GMU_CLK_CFG / 4]);
++		cc[GPU_CC_GX_GMU / 4] |= 1u;
++		cc[GPU_CC_GX_GFX3D / 4] |= 1u;
++		cc[GPU_CC_GFX3D_CFG / 4] = (5u << 8) | 1u;
++		cc[GPU_CC_GFX3D_CMD / 4] = 0x1;
++		IODelay(100);
++		IOLog("SWEET GPU: step7 after gx_gmu=%08x gfx3d=%08x gfx3d_cmd=%08x gfx3d_cfg=%08x\n",
++		    cc[GPU_CC_GX_GMU / 4], cc[GPU_CC_GX_GFX3D / 4],
++		    cc[GPU_CC_GFX3D_CMD / 4], cc[GPU_CC_GFX3D_CFG / 4]);
++		IOLog("SWEET GPU: step7 gpu %08x %08x %08x %08x\n",
++		    r[0], r[1], r[2], r[3]);
++		IOLog("SWEET GPU: step7 gmu %08x %08x %08x %08x\n",
++		    gmu[0], gmu[1], gmu[2], gmu[3]);
+ 	}
+ 	return true;
+ }
